@@ -22,6 +22,8 @@ func _ready() -> void:
 				GameSettings.autotest_time = float(a.substr(7))
 			if a.begins_with("--hard="):
 				GameSettings.difficulty = int(a.substr(7))
+			if a.begins_with("--quality="):
+				GameSettings.quality = int(a.substr(10))
 			if a.begins_with("--size="):
 				GameSettings.map_size = int(a.substr(7))
 			if a.begins_with("--ai="):

@@ -18,6 +18,8 @@ shader_type spatial;
 uniform sampler2D fog_tex : filter_linear, repeat_disable;
 uniform float map_size = 128.0;
 uniform float fog_on = 0.0;
+uniform float hq = 0.0;
+uniform float sway = 0.0;
 varying vec3 lpos;
 varying vec3 lnorm;
 varying float mid;
@@ -26,6 +28,14 @@ void vertex() {
 	lpos = VERTEX;
 	lnorm = NORMAL;
 	mid = UV.x;
+	if (sway > 0.0 && hq > 0.5) {
+		// wind: bend foliage more the higher up it is
+		vec3 wp = MODEL_MATRIX[3].xyz;
+		float ph = TIME * 1.4 + wp.x * 0.21 + wp.z * 0.17;
+		float k = sway * max(VERTEX.y, 0.0);
+		VERTEX.x += (sin(ph) * 0.7 + sin(ph * 2.3) * 0.3) * k;
+		VERTEX.z += cos(ph * 0.8) * 0.5 * k;
+	}
 }
 vec2 face_plane(vec3 p, vec3 n) {
 	vec3 a = abs(n);
@@ -84,9 +94,14 @@ void fragment() {
 	float glow = 1.0 - COLOR.a;
 	c *= surface(mid, lpos, lnorm);
 	float metal = (mid > 4.5 && mid < 5.5) ? 1.0 : 0.0;
+	// contact shading: darken near the ground, lift upward-facing surfaces
+	c *= mix(0.62, 1.0, smoothstep(0.0, 0.55, lpos.y));
+	c *= 0.92 + 0.12 * clamp(lnorm.y, 0.0, 1.0);
+	// soft rim light so units pop against the terrain
+	float rim = pow(1.0 - clamp(dot(NORMAL, VIEW), 0.0, 1.0), 3.0);
 	ALBEDO = c * f * f;
 	METALLIC = 0.45 * metal;
-	EMISSION = c * glow * 3.0 * f;
+	EMISSION = c * glow * 3.0 * f + (c * 0.6 + vec3(0.05, 0.06, 0.08)) * rim * (0.25 + 0.2 * hq) * f;
 	ROUGHNESS = mix(0.82, 0.38, metal);
 	SPECULAR = 0.5 * f;
 }
@@ -144,6 +159,12 @@ void fragment() {
 	float strata = 0.78 + 0.28 * sin(wpos.y * 5.0 + vnoise(wpos.xz * 0.6) * 4.0);
 	vec3 rc = pow(rock_color, vec3(2.2)) * strata * (0.88 + 0.24 * fine);
 	c = mix(c, rc, rock * 0.85);
+	if (hq > 1.5) {
+		// fine grass/dirt grain and darker hollows
+		float grain = vnoise(wpos.xz * 9.0) * 0.6 + vnoise(wpos.xz * 23.0) * 0.4;
+		c *= 0.9 + 0.2 * grain * (1.0 - rock);
+	}
+	c *= mix(0.86, 1.06, smoothstep(-1.0, 4.0, wpos.y));
 	// slow drifting cloud shadows
 	if (cloud_on > 0.5) {
 		float cl = smoothstep(0.5, 0.74, fbm(wpos.xz * 0.018 + vec2(TIME * 0.012, TIME * 0.007)));
@@ -192,6 +213,7 @@ void fragment() {
 	// reflect the sky at grazing angles
 	float fr = pow(1.0 - clamp(dot(NORMAL, VIEW), 0.0, 1.0), 4.0);
 	col = mix(col, sky_color, fr * 0.6);
+	col += vec3(1.0, 0.95, 0.85) * pow(max(vnoise(p * 3.0 + vec2(t * 0.6, t * 0.4)) - 0.55, 0.0) * 2.2, 3.0) * 0.6;
 	// foam along the shore, with lapping bands
 	float fn = vnoise(p * 2.2 + vec2(t * 0.3, -t * 0.2));
 	float shore = 1.0 - smoothstep(0.0, 0.3, d);
@@ -216,9 +238,17 @@ static func shader_code(src: String) -> String:
 	return src.replace("%NOISE%", NOISE_LIB)
 
 static var entity_mat: ShaderMaterial
+static var foliage_mat: ShaderMaterial
+static var grass_mat: ShaderMaterial
 static var ring_mats := {}
 static var ghost_ok: StandardMaterial3D
 static var ghost_bad: StandardMaterial3D
+
+
+static func set_quality(q: int) -> void:
+	for mt in [entity_mat, foliage_mat, grass_mat]:
+		if mt != null:
+			mt.set_shader_parameter("hq", float(q))
 
 
 static func setup(fog_tex: Texture2D, map_size: float, fog_on: bool) -> void:
@@ -227,9 +257,17 @@ static func setup(fog_tex: Texture2D, map_size: float, fog_on: bool) -> void:
 		sh.code = shader_code(ENTITY_SHADER)
 		entity_mat = ShaderMaterial.new()
 		entity_mat.shader = sh
-	entity_mat.set_shader_parameter("fog_tex", fog_tex)
-	entity_mat.set_shader_parameter("map_size", map_size)
-	entity_mat.set_shader_parameter("fog_on", 1.0 if fog_on else 0.0)
+		foliage_mat = ShaderMaterial.new()
+		foliage_mat.shader = sh
+		foliage_mat.set_shader_parameter("sway", 0.03)
+		grass_mat = ShaderMaterial.new()
+		grass_mat.shader = sh
+		grass_mat.set_shader_parameter("sway", 0.35)
+	for mt in [entity_mat, foliage_mat, grass_mat]:
+		mt.set_shader_parameter("fog_tex", fog_tex)
+		mt.set_shader_parameter("map_size", map_size)
+		mt.set_shader_parameter("fog_on", 1.0 if fog_on else 0.0)
+		mt.set_shader_parameter("hq", float(GameSettings.quality))
 	if ghost_ok == null:
 		ghost_ok = _ghost_mat(Color(0.3, 1.0, 0.4, 0.45))
 		ghost_bad = _ghost_mat(Color(1.0, 0.25, 0.2, 0.45))
@@ -272,7 +310,12 @@ static func mesh(key: String, tc: Color = Color.WHITE, variant: int = 0) -> Mesh
 	mb.textured = Defs.BUILDINGS.has(key) or key in ["gate_door", "merc_camp", "shrine"]
 	mb.unit_tex = key in UNIT_MODELS
 	_build(mb, key, tc, variant)
-	var m := mb.commit(entity_mat)
+	var mt := entity_mat
+	if key.begins_with("tree_") or key.begins_with("berry"):
+		mt = foliage_mat
+	elif key.begins_with("decor_"):
+		mt = grass_mat
+	var m := mb.commit(mt)
 	cache[ck] = m
 	return m
 
@@ -837,6 +880,23 @@ static func _build(mb: ModelBuilder, key: String, tc: Color, v: int) -> void:
 			mb.box(Vector3(2.2, 3.3, 2.45), Vector3(0.04, 0.7, 0.5), tc)
 			mb.box(Vector3(-2.2, 2.6, -2.2), Vector3(0.06, 2.2, 0.06), DWOOD)
 			mb.box(Vector3(-2.2, 3.3, -1.95), Vector3(0.04, 0.7, 0.5), tc)
+		# ---------------- ground decor ----------------
+		"decor_grass":
+			for i in 5:
+				var a := TAU * i / 5.0 + rng.randf() * 0.5
+				var o := Vector3(cos(a), 0, sin(a)) * 0.07
+				mb.cone(o + Vector3(0, 0.16, 0), 0.035, 0.32 + rng.randf() * 0.14, Color(0.9, 1.0, 0.85),
+					3, Vector3(cos(a) * 0.35, 0, sin(a) * 0.35))
+		"decor_flower":
+			for i in 3:
+				var o := Vector3(rng.randf_range(-0.12, 0.12), 0, rng.randf_range(-0.12, 0.12))
+				var h := 0.22 + rng.randf() * 0.1
+				mb.cyl(o + Vector3(0, h * 0.5, 0), 0.012, 0.015, h, Color(0.35, 0.6, 0.25), 3)
+				var pc: Color = [Color(1, 0.95, 0.4), Color(0.95, 0.45, 0.6), Color(0.7, 0.6, 1.0), Color(1, 1, 1)][(v + i) % 4]
+				mb.sphere(o + Vector3(0, h, 0), 0.05, pc, Vector3(1, 0.5, 1), 5, 3)
+		"decor_rock":
+			mb.sphere(Vector3(0, 0.04, 0), 0.13, Color(0.6, 0.58, 0.55), Vector3(1.2, 0.55, 0.9), 5, 3)
+			mb.sphere(Vector3(0.13, 0.02, 0.06), 0.07, Color(0.52, 0.5, 0.48), Vector3(1, 0.6, 1), 4, 3)
 		# ---------------- resources ----------------
 		"tree_oak":
 			var s := 0.85 + rng.randf() * 0.35

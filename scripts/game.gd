@@ -171,23 +171,54 @@ func _build_environment() -> void:
 		env.adjustment_enabled = true
 		env.adjustment_saturation = 1.18
 		env.adjustment_contrast = 1.08
-	env.glow_enabled = true
-	env.glow_intensity = 0.6
-	env.glow_bloom = 0.05
-	env.ssao_enabled = false
-	env.fog_enabled = false
+	var q: int = GameSettings.quality
+	var hz: Color = bd["horizon"]
+	sm.sun_angle_max = 18.0
+	sm.sky_curve = 0.12
+	# glow on magic, fires and team gems
+	env.glow_enabled = q >= 1
+	env.glow_intensity = 0.7 if q == 2 else 0.55
+	env.glow_bloom = 0.08 if q == 2 else 0.04
+	env.glow_blend_mode = Environment.GLOW_BLEND_MODE_SOFTLIGHT
+	# soft aerial haze toward the distance
+	env.fog_enabled = q >= 1
+	env.fog_light_color = hz.lerp(bd["sky"], 0.3)
+	env.fog_density = 0.0028 if q == 2 else 0.002
+	env.fog_aerial_perspective = 0.35
+	env.fog_sky_affect = 0.0
+	var rd := RenderingServer.get_rendering_device() != null
+	env.ssao_enabled = q == 2 and rd
+	env.ssao_radius = 1.2
+	env.ssao_intensity = 1.6
+	env.ssil_enabled = false
 	var we := WorldEnvironment.new()
 	we.environment = env
 	add_child(we)
 	sun = DirectionalLight3D.new()
 	sun.light_color = bd["sun"]
-	sun.light_energy = 1.25
-	sun.shadow_enabled = not GameSettings.low_quality
-	if GameSettings.low_quality:
-		env.glow_enabled = false
-		get_viewport().msaa_3d = Viewport.MSAA_DISABLED
-	sun.directional_shadow_max_distance = 120.0
+	sun.light_energy = 1.25 if q == 0 else 1.35
+	sun.shadow_enabled = q >= 1
+	sun.shadow_blur = 1.5 if q == 2 else 1.0
+	sun.shadow_bias = 0.04
+	sun.shadow_normal_bias = 1.2
+	sun.directional_shadow_mode = DirectionalLight3D.SHADOW_PARALLEL_4_SPLITS if q == 2 else DirectionalLight3D.SHADOW_PARALLEL_2_SPLITS
+	RenderingServer.directional_shadow_atlas_set_size(4096 if q == 2 else 2048, true)
+	RenderingServer.directional_soft_shadow_filter_set_quality(
+		RenderingServer.SHADOW_QUALITY_SOFT_MEDIUM if q == 2 else RenderingServer.SHADOW_QUALITY_SOFT_LOW)
+	var vp := get_viewport()
+	vp.msaa_3d = [Viewport.MSAA_DISABLED, Viewport.MSAA_2X, Viewport.MSAA_4X][q]
+	vp.screen_space_aa = Viewport.SCREEN_SPACE_AA_FXAA if q == 0 else Viewport.SCREEN_SPACE_AA_DISABLED
+	sun.directional_shadow_max_distance = 120.0 if q == 2 else 90.0
 	sun.rotation = Vector3(deg_to_rad(-52), deg_to_rad(-35), 0)
+	if q >= 1:
+		# cool sky-coloured fill from the opposite side so shadows aren't flat
+		var fill := DirectionalLight3D.new()
+		fill.light_color = bd["sky"].lerp(Color(0.7, 0.8, 1.0), 0.5)
+		fill.light_energy = 0.28
+		fill.light_specular = 0.0
+		fill.rotation = Vector3(deg_to_rad(-30), deg_to_rad(145), 0)
+		add_child(fill)
+	Models.set_quality(q)
 	add_child(sun)
 
 
@@ -236,8 +267,8 @@ func _build_terrain() -> void:
 	var bdc: Dictionary = MapGenerator.BIOMES[md.biome]
 	var rk: Color = bdc["rock"]
 	terrain_mat.set_shader_parameter("rock_color", Vector3(rk.r, rk.g, rk.b))
-	terrain_mat.set_shader_parameter("cloud_on", 0.0 if GameSettings.low_quality else 1.0)
-	terrain_mat.set_shader_parameter("hq", 0.0 if GameSettings.low_quality else 1.0)
+	terrain_mat.set_shader_parameter("cloud_on", 0.0 if GameSettings.quality == 0 else 1.0)
+	terrain_mat.set_shader_parameter("hq", float(GameSettings.quality))
 	m.surface_set_material(0, terrain_mat)
 	var mi := MeshInstance3D.new()
 	mi.mesh = m
@@ -282,6 +313,59 @@ func _build_terrain() -> void:
 		wm.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
 		wm.position = Vector3(size * 0.5, md.water_level, size * 0.5)
 		add_child(wm)
+
+
+## Grass tufts, flowers and pebbles scattered over open ground (medium/high graphics).
+func _build_decor() -> void:
+	var q: int = GameSettings.quality
+	if q == 0:
+		return
+	var rng := RandomNumberGenerator.new()
+	rng.seed = GameSettings.map_seed + 99
+	var count := int(size * size * (0.14 if q == 2 else 0.07))
+	var bd: Dictionary = MapGenerator.BIOMES[md.biome]
+	var lists := {"decor_grass": [], "decor_flower": [], "decor_rock": []}
+	var vs := size + 1
+	for i in count:
+		var x := rng.randf_range(2, size - 2)
+		var z := rng.randf_range(2, size - 2)
+		var cx := int(x)
+		var cz := int(z)
+		if terrain_walk[cz * size + cx] == 0 or place_occ[cz * size + cx] != 0:
+			continue
+		var h := height_at(x, z)
+		if md.water_level > -50.0 and h < md.water_level + 0.25:
+			continue
+		var near_base := false
+		for st in md.starts:
+			if Vector2(x, z).distance_to(st) < 9.0:
+				near_base = true
+		if near_base:
+			continue
+		if absf(md.h(cx + 1, cz) - md.h(cx, cz)) + absf(md.h(cx, cz + 1) - md.h(cx, cz)) > 0.6:
+			continue
+		var r := rng.randf()
+		var kind := "decor_grass" if r < 0.72 else ("decor_flower" if r < 0.88 else "decor_rock")
+		var col: Color = md.colors[cz * vs + cx]
+		col = col.lightened(0.08) if kind == "decor_grass" else Color.WHITE
+		var sc := rng.randf_range(0.8, 1.4)
+		lists[kind].append([Transform3D(Basis(Vector3.UP, rng.randf() * TAU).scaled(Vector3(sc, sc, sc)), Vector3(x, h, z)), col])
+	for kind in lists:
+		var l: Array = lists[kind]
+		if l.is_empty():
+			continue
+		var mm := MultiMesh.new()
+		mm.transform_format = MultiMesh.TRANSFORM_3D
+		mm.use_colors = true
+		mm.mesh = Models.mesh(kind, Color.WHITE, 0)
+		mm.instance_count = l.size()
+		for i in l.size():
+			mm.set_instance_transform(i, l[i][0])
+			mm.set_instance_color(i, l[i][1])
+		var mmi := MultiMeshInstance3D.new()
+		mmi.multimesh = mm
+		mmi.cast_shadow = GeometryInstance3D.SHADOW_CASTING_SETTING_OFF
+		add_child(mmi)
 
 
 func _init_grid() -> void:
@@ -406,6 +490,7 @@ func _spawn_map_objects() -> void:
 		var mmi := MultiMeshInstance3D.new()
 		mmi.multimesh = mmesh
 		add_child(mmi)
+	_build_decor()
 	for sp in md.shrines:
 		var s := Shrine.new()
 		s.setup(self)
